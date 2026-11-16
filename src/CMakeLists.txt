@@ -192,6 +192,7 @@ add_executable(
 
         units/units.cpp
         utils/radial_profile.cpp
+        utils/ordered_reduce.cpp
         utils/change_rundir.cpp
         utils/derived_vars.cpp
         utils/show_config.cpp

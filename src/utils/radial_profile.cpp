@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <vector>
 
 #include "coordinates/coordinates.hpp"
 #include "coordinates/cell_locations.hpp"
@@ -13,6 +14,7 @@
 #include "hydro/hydro.hpp"
 #include "mesh/mesh.hpp"
 #include "mhd/mhd.hpp"
+#include "utils/ordered_reduce.hpp"
 #include "Kokkos_ScatterView.hpp"
 
 #if MPI_PARALLEL_ENABLED
@@ -157,20 +159,67 @@ DvceArray3D<Real> RadialProfile::Compute(
   // Step 1. Perform the radial binning
   // =======================================================
   // 1-1. Loop over cells and accumulate the radial profiles into bins
-  AccumulateShells(rprof, subcell_parents, parent_count, centers);
+  std::vector<int> touched;  // centers that reach a MeshBlock of this rank
+  AccumulateShells(rprof, subcell_parents, parent_count, centers, touched);
   phase(timings.accumulation);
 
-  // 1-2. Reduce across MPI ranks, if any.
-  // TODO(SMOON) Consider using MPI_Reduce_scatter_block
+  // 1-2. Reduce across MPI ranks, if any. A rank holds nonzero sums only for the centers
+  // it touched, so only those rows travel: they are added per center in ascending rank
+  // order and the totals arrive on rank 0 (OrderedReduceToRoot). The magnetic flux step
+  // reads the totals on every rank, so MHD runs broadcast them back.
+  bool complete_here = true;
 #if MPI_PARALLEL_ENABLED
-  Kokkos::fence();  // complete device writes before MPI reads this memory
-  const int count = static_cast<int>(ncenter*nfields*nbins_);
-  int status;
-  status = MPI_Allreduce(MPI_IN_PLACE, rprof.data(), count,
-                         MPI_ATHENA_REAL, MPI_SUM, MPI_COMM_WORLD);
-  if (status != MPI_SUCCESS) Fail("device-buffer MPI reduction failed");
+  if (global_variable::nranks > 1) {
+    Kokkos::fence();  // complete device writes before the rows are copied to the host
+    const bool root = (global_variable::my_rank == 0);
+    const bool all_ranks = (mesh_->pmb_pack->pmhd != nullptr);
+    complete_here = root || all_ranks;
+    const int row_size = nfields*nbins_;
+    const int ntouched = static_cast<int>(touched.size());
+    DvceArray1D<int> touched_device("rprof_touched", ntouched);
+    auto touched_host = Kokkos::create_mirror_view(touched_device);
+    for (int t=0; t<ntouched; ++t) touched_host(t) = touched[t];
+    Kokkos::deep_copy(touched_device, touched_host);
+    DvceArray3D<Real> rows("rprof_rows", ntouched, nfields, nbins_);
+    if (ntouched > 0) {
+      par_for("radial_profile_rows", DevExeSpace(), 0, ntouched-1, 0, nfields-1,
+              0, nbins_-1,
+        KOKKOS_LAMBDA(int t, int f, int bin) {
+          rows(t, f, bin) = rprof(touched_device(t), f, bin);
+        });
+    }
+    const auto rows_host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), rows);
+    std::vector<OrderedReduceRow> list(ntouched);
+    for (int t=0; t<ntouched; ++t) {
+      list[t].slot = touched[t];
+      list[t].key = global_variable::my_rank;
+      list[t].data = rows_host.data() + static_cast<std::size_t>(t)*row_size;
+    }
+    std::vector<Real> total;
+    if (complete_here) total.resize(static_cast<std::size_t>(ncenter)*row_size);
+    OrderedReduceToRoot(list, ncenter, row_size, root ? total.data() : nullptr);
+    if (all_ranks) {
+      const std::size_t most = std::numeric_limits<int>::max();
+      for (std::size_t offset=0; offset<total.size();) {
+        const int count = static_cast<int>(std::min(total.size()-offset, most));
+        if (MPI_Bcast(total.data()+offset, count, MPI_ATHENA_REAL, 0, MPI_COMM_WORLD)
+            != MPI_SUCCESS) Fail("broadcast of the reduced profiles failed");
+        offset += count;
+      }
+    }
+    if (complete_here) {
+      Kokkos::View<Real***, LayoutWrapper, Kokkos::HostSpace,
+                   Kokkos::MemoryTraits<Kokkos::Unmanaged>>
+          total_host(total.data(), ncenter, nfields, nbins_);
+      Kokkos::deep_copy(rprof, total_host);
+    }
+  }
 #endif
   phase(timings.reduction);
+  if (!complete_here) {
+    if (measure_time) timings.total = clock.seconds();
+    return rprof;
+  }
 
   // =============================================================
   // Step 2. Construct radial profile through proper normalization
@@ -198,7 +247,8 @@ void RadialProfile::AccumulateShells(
     DvceArray3D<Real> &rprof,
     DvceArray1D<SubcellParent> &subcell_parents,
     Kokkos::DualView<int> &parent_count,
-    const DvceArray1D<const RadialProfileCenter> &centers) {
+    const DvceArray1D<const RadialProfileCenter> &centers,
+    std::vector<int> &touched_centers) {
   const auto scatter = Kokkos::Experimental::create_scatter_view(rprof);
   const int ncenter = centers.extent(0);
   // Capture variables
@@ -225,11 +275,59 @@ void RadialProfile::AccumulateShells(
   const auto meshblock_sizes = pack->pmb->mb_size.d_view;
   const std::uint64_t ncells = std::uint64_t(indcs.nx1)*indcs.nx2*indcs.nx3;
   const std::uint64_t nmb = pack->nmb_thispack;
-  if (static_cast<std::uint64_t>(ncenter)*nmb*ncells > std::numeric_limits<std::int64_t>::max()) {
-    Fail("cell loop overflow");
-  }
   const Real dr = dr_;
   const int nbins = nbins_;
+
+  // (center, MeshBlock) pairs to visit. A cell is binned only if its distance from the
+  // center is below (nbins-0.5)*dr, so a block whose nearest point is farther than
+  // nbins*dr plus one cell width cannot contribute and is skipped. The remaining pairs
+  // keep the (center, block) order of the loop over all pairs, so each bin receives the
+  // same additions in the same order.
+  const auto centers_host =
+      Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), centers);
+  const auto &sizes_host = pack->pmb->mb_size.h_view;
+  const auto gap = [](Real x, Real lo, Real hi, Real length) {
+    Real d = std::numeric_limits<Real>::max();  // periodic distance from x to [lo, hi]
+    for (int n=-1; n<=1; ++n) {
+      const Real xs = x + n*length;
+      d = std::min(d, std::max({static_cast<Real>(0.0), lo - xs, xs - hi}));
+    }
+    return d;
+  };
+  std::vector<int> pair_center_host, pair_block_host;
+  touched_centers.clear();
+  for (int c=0; c<ncenter; ++c) {
+    bool touched = false;
+    for (int m=0; m<static_cast<int>(nmb); ++m) {
+      const auto &block = sizes_host(m);
+      const Real g1 = gap(centers_host(c).x1, block.x1min, block.x1max, lx1);
+      const Real g2 = gap(centers_host(c).x2, block.x2min, block.x2max, lx2);
+      const Real g3 = gap(centers_host(c).x3, block.x3min, block.x3max, lx3);
+      const Real reach = nbins*dr + block.dx1;
+      if (g1*g1 + g2*g2 + g3*g3 > reach*reach) continue;
+      pair_center_host.push_back(c);
+      pair_block_host.push_back(m);
+      touched = true;
+    }
+    if (touched) touched_centers.push_back(c);
+  }
+  const std::uint64_t npair = pair_center_host.size();
+  if (npair > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+      npair*ncells > std::numeric_limits<std::int64_t>::max()) {
+    Fail("cell loop overflow");
+  }
+  DvceArray1D<int> pair_center("rprof_pair_center", npair);
+  DvceArray1D<int> pair_block("rprof_pair_block", npair);
+  {
+    auto center_mirror = Kokkos::create_mirror_view(pair_center);
+    auto block_mirror = Kokkos::create_mirror_view(pair_block);
+    for (std::uint64_t p=0; p<npair; ++p) {
+      center_mirror(p) = pair_center_host[p];
+      block_mirror(p) = pair_block_host[p];
+    }
+    Kokkos::deep_copy(pair_center, center_mirror);
+    Kokkos::deep_copy(pair_block, block_mirror);
+  }
   const int nbins_subcell_corrected = nbins_subcell_corrected_;
   const int nsub = nsub_;
 
@@ -425,17 +523,21 @@ void RadialProfile::AccumulateShells(
   };
   // END_KOKKOS_LAMBDA
 
-  par_for<std::int64_t>("radial_binning", DevExeSpace(),
-      0, static_cast<int>(ncenter)-1, 0, static_cast<int>(nmb)-1,
-      indcs.ks, indcs.ke, indcs.js, indcs.je, indcs.is, indcs.ie,
-      KOKKOS_LAMBDA(int c, int m, int k, int j, int i) {
-    const int bin = DumpCellToBin(c, m, k, j, i, -1, -1, -1);
-    // Record parent cell information needed for the subsequent subcell corection.
-    if (nbins_subcell_corrected > 0 && bin <= nbins_subcell_corrected) {
-      const int idx = Kokkos::atomic_fetch_add(&parent_count.view_device()(), 1);
-      subcell_parents(idx) = {c, m, k, j, i};
-    }
-  });
+  if (npair > 0) {
+    par_for<std::int64_t>("radial_binning", DevExeSpace(),
+        0, static_cast<int>(npair)-1, 0, 0,
+        indcs.ks, indcs.ke, indcs.js, indcs.je, indcs.is, indcs.ie,
+        KOKKOS_LAMBDA(int p, int, int k, int j, int i) {
+      const int c = pair_center(p);
+      const int m = pair_block(p);
+      const int bin = DumpCellToBin(c, m, k, j, i, -1, -1, -1);
+      // Record parent cell information needed for the subsequent subcell corection.
+      if (nbins_subcell_corrected > 0 && bin <= nbins_subcell_corrected) {
+        const int idx = Kokkos::atomic_fetch_add(&parent_count.view_device()(), 1);
+        subcell_parents(idx) = {c, m, k, j, i};
+      }
+    });
+  }
   parent_count.modify_device();
   parent_count.sync_host();
   par_for("subcell_correction", DevExeSpace(), 0, parent_count.view_host()()-1,

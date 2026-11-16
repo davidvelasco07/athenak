@@ -2,6 +2,7 @@
 #define UTILS_RADIAL_PROFILE_HPP_
 
 #include <cstdint>
+#include <vector>
 
 #include "athena.hpp"
 
@@ -113,12 +114,18 @@ class RadialProfile {
   struct SubcellParent {int c, m, k, j, i;};
 
   RadialProfile(Mesh *mesh, Real rmax, int nbins_subcell = 4, int nsub = 4);
+  // The returned profiles are complete on MPI rank 0. Other ranks receive them only in
+  // MHD runs (the magnetic flux step reads them); otherwise they keep their own partial
+  // sums, without normalization.
   DvceArray3D<Real> Compute(const DvceArray1D<const RadialProfileCenter>& centers);
+  // touched_centers returns, in ascending order, the centers whose binning range reaches
+  // at least one MeshBlock of this rank; the sums of all other centers stay zero here.
   void AccumulateShells(
       DvceArray3D<Real> &rprof,
       DvceArray1D<SubcellParent> &subcell_parents,
       Kokkos::DualView<int> &parent_count,
-      const DvceArray1D<const RadialProfileCenter> &centers);
+      const DvceArray1D<const RadialProfileCenter> &centers,
+      std::vector<int> &touched_centers);
   void NormalizeProfiles(DvceArray3D<Real> &rprof);
   void CalculateMagneticFlux(
       DvceArray3D<Real> &rprof,

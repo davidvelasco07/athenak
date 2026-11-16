@@ -16,6 +16,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "athena.hpp"
 #include "globals.hpp"
@@ -24,6 +25,7 @@
 #include "mhd/mhd.hpp"
 #include "mesh/mesh.hpp"
 #include "outputs.hpp"
+#include "utils/ordered_reduce.hpp"
 
 #if MPI_PARALLEL_ENABLED
 #include <mpi.h>
@@ -51,7 +53,9 @@ ProjectionOutput::ProjectionOutput(ParameterInput *pin, Mesh *pm, OutputParamete
   if (global_variable::my_rank == 0) mkdir("proj", 0775);
 }
 
-// Sum each block's line-of-sight cells before atomically adding to the global image.
+// Sum each block's line-of-sight cells into a tile, add the tiles of the blocks that
+// share a line of sight in ascending block order, and assemble the image on rank 0.
+// Only the tiles travel between ranks (OrderedReduceToRoot); rank 0 alone holds an image.
 void ProjectionOutput::CalculateProjection(Mesh *pm, int axis) {
   auto *pack = pm->pmb_pack;
   bool mhd = pack->pmhd != nullptr;
@@ -69,30 +73,14 @@ void ProjectionOutput::CalculateProjection(Mesh *pm, int axis) {
   int nline = block_counts[axis];
   int is = starts[0], js = starts[1], ks = starts[2];
   Real dl = lengths[axis]/counts[axis];
+  int nmb = pack->nmb_thispack;
 
-  // Release the previous axis before allocation to avoid keeping two image buffers.
-  if (image.extent(1) != nslow || image.extent(2) != nfast) {
-    image = DvceArray3D<Real>();
-    image = DvceArray3D<Real>("projection", nfield, nslow, nfast);
-  }
-  Kokkos::deep_copy(image, 0.0);
-  auto sums = image;
   auto u = mhd ? pack->pmhd->u0 : pack->phydro->u0;
   DvceArray5D<Real> bcc;
   if (mhd) bcc = pack->pmhd->bcc0;
 
-  DualArray2D<int> offsets("projection_offsets", pack->nmb_thispack, 2);
-  for (int m=0; m<pack->nmb_thispack; ++m) {
-    auto loc = pm->lloc_eachmb[pack->pmb->mb_gid.h_view(m)];
-    int logical[3] = {loc.lx1, loc.lx2, loc.lx3};
-    offsets.h_view(m,0) = logical[fast_axis]*block_fast;
-    offsets.h_view(m,1) = logical[slow_axis]*block_slow;
-  }
-  offsets.modify_host();
-  offsets.sync_device();
-  auto pixel_offset = offsets.d_view;
-  par_for("projection_sum", DevExeSpace(), 0, pack->nmb_thispack-1,
-          0, block_slow-1, 0, block_fast-1,
+  DvceArray4D<Real> tiles("projection_tiles", nmb, nfield, block_slow, block_fast);
+  par_for("projection_sum", DevExeSpace(), 0, nmb-1, 0, block_slow-1, 0, block_fast-1,
     KOKKOS_LAMBDA(int m, int slow, int fast) {
       Real column[7] = {};
       for (int line=0; line<nline; ++line) {
@@ -106,28 +94,56 @@ void ProjectionOutput::CalculateProjection(Mesh *pm, int axis) {
           if (mhd) column[4+c] += rho*bcc(m,c,k,j,i)*dl;
         }
       }
-      int global_fast = pixel_offset(m,0) + fast;
-      int global_slow = pixel_offset(m,1) + slow;
       for (int f=0; f<nfield; ++f) {
-        Kokkos::atomic_add(&sums(f,global_slow,global_fast), column[f]);
+        tiles(m,f,slow,fast) = column[f];
       }
     });
-  Kokkos::fence();
-#if MPI_PARALLEL_ENABLED
-  for (std::size_t offset=0; offset<image.size();) {
-    int count = static_cast<int>(std::min(image.size()-offset,
-                                        static_cast<std::size_t>(INT_MAX)));
-    MPI_Allreduce(MPI_IN_PLACE, image.data()+offset, count, MPI_ATHENA_REAL, MPI_SUM,
-                  MPI_COMM_WORLD);
-    offset += count;
+  auto tiles_host = Kokkos::create_mirror_view_and_copy(HostMemSpace(), tiles);
+
+  // One slot per column of blocks along the line of sight. Blocks are added in
+  // global-ID order, which on a uniform mesh is ascending position along that line.
+  int nblock_fast = nfast/block_fast, nblock_slow = nslow/block_slow;
+  int tile_size = nfield*block_slow*block_fast;
+  std::vector<OrderedReduceRow> rows(nmb);
+  for (int m=0; m<nmb; ++m) {
+    int gid = pack->pmb->mb_gid.h_view(m);
+    auto loc = pm->lloc_eachmb[gid];
+    int logical[3] = {loc.lx1, loc.lx2, loc.lx3};
+    rows[m].slot = logical[slow_axis]*nblock_fast + logical[fast_axis];
+    rows[m].key = gid;
+    rows[m].data = tiles_host.data() + static_cast<std::size_t>(m)*tile_size;
   }
-#endif
-  if (global_variable::my_rank == 0) {
-    par_for("projection_normalize", DevExeSpace(), 1, nfield-1, 0, nslow-1, 0, nfast-1,
-      KOKKOS_LAMBDA(int f, int slow, int fast) {
-        sums(f,slow,fast) /= sums(0,slow,fast);
-      });
-    Kokkos::fence();
+  bool root = global_variable::my_rank == 0;
+  std::vector<Real> columns;
+  if (root) columns.resize(static_cast<std::size_t>(nblock_slow)*nblock_fast*tile_size);
+  OrderedReduceToRoot(rows, nblock_slow*nblock_fast, tile_size,
+                      root ? columns.data() : nullptr);
+  if (!root) return;
+
+  // Place the summed tiles in the image [field, slow, fast] and normalize by the surface
+  // density.
+  std::size_t pixels = static_cast<std::size_t>(nslow)*nfast;
+  image.resize(nfield*pixels);
+  for (int bs=0; bs<nblock_slow; ++bs) {
+    for (int bf=0; bf<nblock_fast; ++bf) {
+      const Real *tile = columns.data()
+                         + (static_cast<std::size_t>(bs)*nblock_fast + bf)*tile_size;
+      for (int f=0; f<nfield; ++f) {
+        for (int slow=0; slow<block_slow; ++slow) {
+          const Real *src = tile
+                            + (static_cast<std::size_t>(f)*block_slow + slow)*block_fast;
+          Real *dst = image.data() + f*pixels
+                      + (static_cast<std::size_t>(bs)*block_slow + slow)*nfast
+                      + static_cast<std::size_t>(bf)*block_fast;
+          std::copy(src, src + block_fast, dst);
+        }
+      }
+    }
+  }
+  for (int f=1; f<nfield; ++f) {
+    for (std::size_t n=0; n<pixels; ++n) {
+      image[f*pixels + n] /= image[n];
+    }
   }
 }
 
@@ -174,10 +190,9 @@ void ProjectionOutput::WriteOutputFile(Mesh *pm, ParameterInput *pin) {
   for (int axis=0; axis<3; ++axis) {
     CalculateProjection(pm, axis);
     if (global_variable::my_rank == 0) {
-      auto host_image = Kokkos::create_mirror_view_and_copy(HostMemSpace(), image);
-      std::size_t pixels = image.extent(1)*image.extent(2);
+      std::size_t pixels = image.size()/nfield;
       for (int f=0; f<nfield; ++f) {
-        projfile.Write_any_type(host_image.data()+f*pixels, pixels, "Real", true);
+        projfile.Write_any_type(image.data()+f*pixels, pixels, "Real", true);
       }
     }
   }

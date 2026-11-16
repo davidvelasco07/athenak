@@ -436,7 +436,7 @@ class ProjectionOutput : public BaseTypeOutput {
   void CalculateProjection(Mesh *pm, int axis);
 
  private:
-  DvceArray3D<Real> image;  // [field, slow, fast], reused for each viewing axis
+  std::vector<Real> image;  // [field, slow, fast] on rank 0, reused for each axis
 };
 
 // Forward declaration
