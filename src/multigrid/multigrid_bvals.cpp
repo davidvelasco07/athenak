@@ -2646,6 +2646,14 @@ TaskStatus MultigridBoundaryValues::InitRecvMG(const int nvars) {
     mg_rp_active_level_ = -1;
   }
 
+  // The unpack kernel of the previous exchange at this level reads
+  // mg_rank_recvbuf_vars_, and on a device it may still be queued when this task runs
+  // (StartReceive is scheduled right behind RecvBoundary, with no fence in between).
+  // GPU-aware MPI copies an arriving payload into the buffer from its own stream, so a
+  // neighbour that is one exchange ahead can overwrite the data before it is unpacked.
+  // Drain the device before the buffer is handed back to MPI.
+  if (!mg_recv_var_msgs_.empty()) Kokkos::fence();
+
   // Payload-only Irecv: the receiver derives the payload layout from its own
   // sorted recv entries (see BuildRankPackedMGMetadata), so no header is sent.
   for (std::size_t i = 0; i < mg_recv_var_msgs_.size(); ++i) {
